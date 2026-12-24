@@ -58,12 +58,32 @@ test('a phone cannot answer a request that was sent to a different phone', async
   } finally { await s.close(); }
 });
 
-test('offline phone is 503; malformed frames do not crash the server', async () => {
+test('offline phone: JSON-RPC gets a JSON-RPC answer, anything else 503; malformed frames do not crash the server', async () => {
   const s = await startServer();
   try {
     await linkLegacy(s, PHONE, RELAY_TOKEN);
     const f = await oauthFlow(s, PHONE);
-    assert.equal((await mcp(s, f.tokens.access_token)).status, 503);
+    const tok = f.tokens.access_token;
+    const ping = await mcp(s, tok);
+    assert.equal(ping.status, 200);
+    const pj = await ping.json();
+    assert.equal(pj.jsonrpc, '2.0');
+    assert.equal(pj.id, 1);
+    assert.equal(pj.error.code, -32000);
+    assert.match(pj.error.message, /Open InboxIQ/);
+    const call = await (await mcp(s, tok, { jsonrpc: '2.0', id: 'c1', method: 'tools/call', params: { name: 'x' } })).json();
+    assert.equal(call.id, 'c1');
+    assert.equal(call.result.isError, true);
+    assert.match(call.result.content[0].text, /Open InboxIQ/);
+    const note = await mcp(s, tok, { jsonrpc: '2.0', method: 'notifications/initialized' });
+    assert.equal(note.status, 202);
+    const batch = await (await mcp(s, tok, [{ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { jsonrpc: '2.0', method: 'notifications/initialized' }])).json();
+    assert.equal(batch.length, 1);
+    assert.equal(batch[0].id, 2);
+    assert.equal(batch[0].error.code, -32000);
+    const plain = await mcp(s, tok, { id: 1 });
+    assert.equal(plain.status, 503);
+    assert.equal(plain.headers.get('retry-after'), '900');
     const c = await connectPhone(s, RELAY_TOKEN, () => undefined);
     for (const frame of ['null', '7', '"x"', '[]', '{bad', '{"correlationId":{"a":1}}']) c.ws.send(frame);
     await new Promise((r) => setTimeout(r, 100));
