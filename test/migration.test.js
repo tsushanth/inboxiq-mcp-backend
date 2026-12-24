@@ -97,7 +97,7 @@ test('PHONE_HASH_SECRET: new rows hold no plaintext number anywhere in the datab
   try {
     await linkWithOtp(s, PHONE, RELAY_TOKEN);
     const f = await oauthFlow(s, PHONE);
-    assert.equal((await mcp(s, f.tokens.access_token)).status, 503);
+    assert.equal((await (await mcp(s, f.tokens.access_token)).json()).error.code, -32000);
     const c = await connectPhone(s, RELAY_TOKEN);
     assert.equal((await mcp(s, f.tokens.access_token)).status, 200);
     s.db.pragma('wal_checkpoint(TRUNCATE)');

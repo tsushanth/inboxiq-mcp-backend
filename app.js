@@ -663,6 +663,25 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
 
   // ---------- /mcp: what Claude actually calls after OAuth ----------
 
+  const OFFLINE_MESSAGE = 'InboxIQ on your phone is not connected. Open InboxIQ, turn on Connect to Claude, then try again.';
+  const isJsonRpc = (m) => m && typeof m === 'object' && !Array.isArray(m) && m.jsonrpc === '2.0' && typeof m.method === 'string';
+  const hasId = (m) => Object.prototype.hasOwnProperty.call(m, 'id') && m.id !== null && m.id !== undefined;
+  function offlineAnswer(m) {
+    // tools/call: a tool result with isError, which the model reads and passes on; any other method: a JSON-RPC error.
+    if (m.method === 'tools/call') return { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: OFFLINE_MESSAGE }], isError: true } };
+    return { jsonrpc: '2.0', id: m.id, error: { code: -32000, message: OFFLINE_MESSAGE } };
+  }
+  /** JSON-RPC answer for a phone that is offline: object or array to send, null for notifications only (202), undefined if not JSON-RPC. */
+  function offlineJsonRpcReply(body) {
+    if (Array.isArray(body)) {
+      if (!body.length || !body.every(isJsonRpc)) return undefined;
+      const out = body.filter(hasId).map(offlineAnswer);
+      return out.length ? out : null;
+    }
+    if (!isJsonRpc(body)) return undefined;
+    return hasId(body) ? offlineAnswer(body) : null;
+  }
+
   app.post('/mcp', limiter(120), async (req, res) => {
     const auth = str(req.headers['authorization'], 512);
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
@@ -686,8 +705,13 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
       relayStats.record(map[err.message] ? err.message : 'failed');
       if (err.message === 'phone_not_connected') {
         noteOfflinePhone(rowKey(row));
+        const reply = offlineJsonRpcReply(req.body);
+        // A JSON-RPC request gets a JSON-RPC answer (HTTP 200) so Claude shows the user what to do instead of treating the
+        // server as down and retrying; a notification is accepted (202). Anything that is not JSON-RPC keeps the plain 503.
+        if (reply === null) return res.status(202).end();
+        if (reply) return res.json(reply);
         res.setHeader('Retry-After', '900');
-        return res.status(status).json({ error: err.message, message: 'InboxIQ on your phone is not connected. Open InboxIQ, turn on Connect to Claude, then try again.' });
+        return res.status(status).json({ error: err.message, message: OFFLINE_MESSAGE });
       }
       // phone_not_connected / too_many_requests / relay_timeout are normal phone-side states; anything else is ours.
       if (!map[err.message]) monitor.failure('relay-unexpected', 'InboxIQ relay failed with an unexpected error', { cls: String(err?.code || err?.name || 'error').slice(0, 40) });

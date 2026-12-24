@@ -27,7 +27,7 @@ test('calls for a long-silent phone say what to do, are counted, and alert once 
   try {
     await linkLegacy(s, PHONE, RELAY_TOKEN);
     const f = await oauthFlow(s, PHONE);
-    let r = await mcp(s, f.tokens.access_token);
+    let r = await mcp(s, f.tokens.access_token, { id: 1 });
     assert.equal(r.status, 503);
     assert.equal(r.headers.get('retry-after'), '900');
     assert.match((await r.json()).message, /Open InboxIQ/);

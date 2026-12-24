@@ -93,6 +93,9 @@ RFC 7009: `token`, `client_id`. Always `200 {}`. Revokes the grant for a refresh
 `401 missing_token | invalid_or_expired_token` (now with `WWW-Authenticate: Bearer error="invalid_token"`),
 `400 invalid_request`, `413 payload_too_large`, `429 too_many_requests` (16 in-flight per number),
 `503 phone_not_connected` (with `Retry-After: 900` and a plain `message`), `504 relay_timeout` (30 s), `502 relay_failed`.
+Phone offline and the body is JSON-RPC 2.0 (2026-12-23): instead of the 503, a request gets `200` with a JSON-RPC answer carrying the
+"open InboxIQ" text (`tools/call` -> `result` with `isError: true`; any other method -> `error.code -32000`), a notification gets
+`202`, and a batch gets an array of answers for its requests. Only a non-JSON-RPC body still gets `503 phone_not_connected`.
 `GET /healthz/deep` also returns `relay.phonesConnected` and `relay.last24h` (`calls`, `ok`, `notConnected`, `timedOut`,
 `limited`, `failed`; in memory, reset by a restart). When calls arrive for a phone silent for over a day, the relay reports
 `relay-phone-offline` at most once a day.
