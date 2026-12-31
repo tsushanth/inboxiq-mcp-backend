@@ -24,8 +24,9 @@ test('Twilio auth failure on /phone/link/start alerts once, with the code only a
     const r = await postJson(`${s.base}/phone/link/start`, { phone_number: PHONE });
     assert.equal(r.status, 502);
     assert.equal(m.calls.length, 1);
-    assert.equal(m.calls[0][0], 'failure');
-    assert.equal(m.calls[0][1], 'otp-delivery');
+    assert.deepEqual(m.calls[0].slice(0, 3), ['backendError', 'POST', '/phone/link/start']);
+    assert.equal(m.calls[0][4], 502);
+    assert.deepEqual(m.calls[0][6], { twilioCode: '20003', status: '400' });
     assert.ok(!JSON.stringify(m.calls).includes('415555'), 'no phone digits reach the reporter');
   } finally { await s.close(); }
 });
@@ -48,7 +49,10 @@ test('unconfigured delivery alerts', async () => {
     s.behaviour.configured = false;
     const r = await postJson(`${s.base}/phone/link/start`, { phone_number: PHONE });
     assert.equal(r.status, 503);
-    assert.deepEqual(m.calls[0].slice(0, 2), ['failure', 'otp-delivery']);
+    assert.equal(m.calls.length, 1);
+    assert.deepEqual(m.calls[0].slice(0, 3), ['backendError', 'POST', '/phone/link/start']);
+    assert.equal(m.calls[0][3].message, 'otp_delivery_not_configured');
+    assert.equal(m.calls[0][4], 503);
   } finally { await s.close(); }
 });
 

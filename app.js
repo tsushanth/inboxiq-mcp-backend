@@ -71,6 +71,10 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
   const legacyCol = (key) => key;
 
   const app = express();
+  const asyncRoute = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch(next);
+  const routeTemplate = (req) => (typeof req.route?.path === 'string' ? req.route.path : 'unmatched');
+  /** The error behind the 5xx this request is about to answer; reported once by the finish hook. Context: codes only. */
+  const noteServerError = (res, err, context) => { res.locals.serverError = { err, context }; };
   const wsInstance = expressWs(app, undefined, { wsOptions: { maxPayload: 1024 * 1024 } });
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -87,6 +91,31 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
     handler: (req, res) => res.status(429).json({ error: 'rate_limited' }),
   });
 
+  // First: every response >= 500 is reported once, at 'finish', as backend_error with the route template, status and a request id.
+  // Routes hand the error behind a 5xx over with noteServerError(res, err); a 5xx answered without one still reports. 5xx JSON bodies
+  // get request_id (also in X-Request-Id). Never the body, query, headers, IP or a phone number.
+  app.use((req, res, next) => {
+    const requestId = crypto.randomUUID();
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    const json = res.json;
+    res.json = function (body) {
+      try {
+        if (res.statusCode >= 500 && body && typeof body === 'object' && !Array.isArray(body)) body = { ...body, request_id: requestId };
+      } catch { /* send what the route gave */ }
+      return json.call(this, body);
+    };
+    res.on('finish', () => {
+      try {
+        if (res.statusCode < 500 || res.locals.failureReported) return;
+        res.locals.failureReported = true;
+        const noted = res.locals.serverError;
+        const err = noted?.err ?? Object.assign(new Error('handler answered without an error'), { name: 'HandlerResponse', stack: '' });
+        monitor.backendError(req.method, routeTemplate(req), err, res.statusCode, requestId, noted?.context ?? {});
+      } catch { /* never break a response */ }
+    });
+    next();
+  });
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -280,9 +309,7 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
     } catch (err) {
       db.prepare('DELETE FROM otp_challenges WHERE id = ?').run(id);
       logger.error(`otp delivery failed (${err?.code || err?.name || 'error'})`);
-      const c = classifyDeliveryError(err);
-      if (c.alert) monitor.failure('otp-delivery', c.message, c.context);
-      return { error: 'delivery_failed' };
+      return { error: 'delivery_failed', cause: err, delivery: classifyDeliveryError(err) };
     }
     return { id };
   }
@@ -327,10 +354,12 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
       const phone = normalizePhone(req.body?.phone_number);
       if (!phone) return res.send(renderPhoneForm(params, 'Enter a valid phone number in +1XXXXXXXXXX format.'));
       if (!delivery.configured) {
-        monitor.failure('otp-delivery', 'InboxIQ relay OTP delivery is not configured', { cls: 'not-configured' });
-        return res.status(500).send('Verification delivery is not configured.');
+        noteServerError(res, new Error('otp_delivery_not_configured'), { cls: 'not-configured' });
+        return res.status(500).send(`Verification delivery is not configured. Request id: ${res.locals.requestId}`);
       }
       const sent = await sendOtp(phone, 'auth');
+      // Answered 200 with the form again, so this failure report is the only signal (caller-side Twilio codes excepted).
+      if (sent.delivery?.alert) monitor.failure('otp-delivery', sent.delivery.message, sent.delivery.context);
       if (sent.error) return res.send(renderPhoneForm(params, sendMessage[sent.error]));
       res.send(renderOtpForm(params, phone));
     } catch (e) { next(e); }
@@ -492,13 +521,19 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
       const phone = normalizePhone(req.body?.phone_number);
       if (!phone) return res.status(400).json({ error: 'invalid_phone_number' });
       if (!delivery.configured) {
-        monitor.failure('otp-delivery', 'InboxIQ relay OTP delivery is not configured', { cls: 'not-configured' });
+        noteServerError(res, new Error('otp_delivery_not_configured'), { cls: 'not-configured' });
         return res.status(503).json({ error: 'otp_delivery_unavailable' });
       }
       const sent = await sendOtp(phone, 'link');
       if (sent.error === 'rate_limited') return res.status(429).json({ error: 'rate_limited' });
       if (sent.error === 'destination_not_allowed') return res.status(400).json({ error: 'destination_not_allowed' });
-      if (sent.error) return res.status(502).json({ error: 'delivery_failed' });
+      if (sent.error) {
+        // A mistyped or unreachable number (caller-side Twilio code) is the person's input, not our failure: never reported
+        // (owner rule in monitor.js). Anything else is one backend_error with the Twilio code only, never its message.
+        if (sent.delivery?.alert) noteServerError(res, sent.cause, sent.delivery.context);
+        else res.locals.failureReported = true;
+        return res.status(502).json({ error: 'delivery_failed' });
+      }
       res.json({ challenge_id: sent.id, expires_in: OTP_TTL_MS / 1000 });
     } catch (e) { next(e); }
   });
@@ -682,7 +717,8 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
     return hasId(body) ? offlineAnswer(body) : null;
   }
 
-  app.post('/mcp', limiter(120), async (req, res) => {
+  // Express 4 does not forward a rejected async handler to the error handler: asyncRoute does, so a throw is a reported 500, not a hung request.
+  app.post('/mcp', limiter(120), asyncRoute(async (req, res) => {
     const auth = str(req.headers['authorization'], 512);
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
     const unauthorized = (error) => {
@@ -711,13 +747,16 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
         if (reply === null) return res.status(202).end();
         if (reply) return res.json(reply);
         res.setHeader('Retry-After', '900');
+        // The phone app is not connected: the person's state, not a server failure. Not reported per response; a phone silent
+        // for over a day is reported once a day (relay-phone-offline, above).
+        res.locals.failureReported = true;
         return res.status(status).json({ error: err.message, message: OFFLINE_MESSAGE });
       }
       // phone_not_connected / too_many_requests / relay_timeout are normal phone-side states; anything else is ours.
-      if (!map[err.message]) monitor.failure('relay-unexpected', 'InboxIQ relay failed with an unexpected error', { cls: String(err?.code || err?.name || 'error').slice(0, 40) });
+      noteServerError(res, err);
       res.status(status).json({ error: map[err.message] ? err.message : 'relay_failed' });
     }
-  });
+  }));
 
   app.get('/healthz', (req, res) => res.json({ ok: true }));
 
@@ -736,11 +775,18 @@ export function createApp({ db, delivery, config = loadConfig(), logger = consol
 
   // Last-resort handlers: never leak stack traces or internals.
   app.use((err, req, res, next) => {
-    if (res.headersSent) return next(err);
+    if (res.headersSent) {
+      // Failed after a non-5xx status went out: the finish hook will not see a 5xx, so report it here, once.
+      if (res.statusCode < 500 && !res.locals.failureReported && !(err?.status >= 400 && err?.status < 500)) {
+        res.locals.failureReported = true;
+        monitor.backendError(req.method, routeTemplate(req), err, 500, res.locals.requestId);
+      }
+      return next(err);
+    }
     if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'payload_too_large' });
     if (err?.type === 'entity.parse.failed' || err?.status === 400) return res.status(400).json({ error: 'invalid_request' });
-    logger.error(`unhandled error (${err?.code || err?.name || 'error'})`);
-    monitor.backendError(req.method, req.route?.path ?? 'unmatched', err, 500);
+    logger.error(`unhandled error (${err?.code || err?.name || 'error'}) request ${res.locals.requestId}`);
+    noteServerError(res, err);
     res.status(500).json({ error: 'server_error' });
   });
 
