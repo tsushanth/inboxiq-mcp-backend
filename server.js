@@ -14,7 +14,7 @@ const { app, purgeExpired } = createApp({ db, delivery, config, monitor });
 // A rejected promise (e.g. a failed outbound call) must never take the relay down for every user.
 process.on('unhandledRejection', (err) => {
   console.error(`unhandledRejection (${err?.code || err?.name || 'error'})`);
-  monitor.failure('unhandledRejection', 'InboxIQ relay unhandled promise rejection', { cls: String(err?.code || err?.name || 'error').slice(0, 40) });
+  monitor.processError('unhandledRejection', err);
 });
 process.on('uncaughtException', async (err) => {
   console.error(`uncaughtException (${err?.code || err?.name || 'error'})`);
